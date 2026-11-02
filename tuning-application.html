@@ -749,7 +749,7 @@ async function submitApplication(){
 
     // A hidden box that people never see: only a bot fills it in. Look like it worked, send nothing.
     const trap = document.getElementById('f_hp_site');
-    if(trap && trap.value.trim()){ showReceived(null); return; }
+    if(trap && trap.value.trim()){ showReceived(null, false); return; }
 
     let saved = null, done = false;
     if(await probeServerCheck()){
@@ -780,14 +780,42 @@ async function submitApplication(){
         saved = res.data;
       }
     }
-    showReceived(saved);
+    showReceived(saved, true);
   }catch(e){
     btn.disabled = false; btn.textContent = 'Submit';
     fail('4', e.plain ? e.message : 'Something went wrong: ' + (e.message || 'unknown error') + '. Please try again.', null);
   }
 }
 
-function showReceived(saved){
+// The new application's id, from whatever shape the saving function answered with (object, one-row array, or JSON text).
+function pickSaved(data){
+  let d = data;
+  if(typeof d === 'string'){ try{ d = JSON.parse(d); }catch(e){ return null; } }
+  if(Array.isArray(d)) d = d[0];
+  return d && typeof d === 'object' && d.id ? d : null;
+}
+
+// Asks tuning-notify to email the customer and alert the staff inbox. Retried (now, then after 2s, 6s, 15s) until the server
+// confirms - a single dropped request used to mean nobody was ever told. The server sends each email exactly once however
+// many times this runs, so retrying is always safe.
+function notifyNewApplication(body){
+  const delays = [0, 2000, 6000, 15000];
+  (function attempt(i){
+    fetch(SUPABASE_URL + '/functions/v1/tuning-notify', {
+      method: 'POST',
+      keepalive: true, // finish sending even if the customer closes the tab right away
+      headers: API_HEADERS,
+      body: JSON.stringify(body)
+    }).then(function(r){
+      return r.json().then(function(j){ return !!(r.ok && j && j.success); }, function(){ return false; });
+    }).catch(function(){ return false; }).then(function(ok){
+      if(!ok && i + 1 < delays.length) setTimeout(function(){ attempt(i + 1); }, delays[i + 1] - delays[i]);
+    });
+  })(0);
+}
+
+function showReceived(saved, notify){
+  saved = pickSaved(saved);
   document.getElementById('successMsg').innerHTML =
     'Thank you, ' + escapeHtml(APP.customer_name.split(' ')[0] || '') + '. Your Ghost Tuning application' + (saved && saved.application_number != null ? ' (#' + escapeHtml(String(saved.application_number)) + ')' : '') + ' has been received.<br><br>' +
     'Our tuning department will review it and follow up at <strong>' + escapeHtml(APP.customer_email) + '</strong> within 7 business days.';
@@ -795,15 +823,9 @@ function showReceived(saved){
   clearDraft();
   showStep('success');
 
-  // Confirmation email - fire and forget, never block the success screen on this
-  if(saved && saved.id){
-    fetch(SUPABASE_URL + '/functions/v1/tuning-notify', {
-      method: 'POST',
-      keepalive: true, // finish sending even if the customer closes the tab right away
-      headers: API_HEADERS,
-      body: JSON.stringify({ action: 'application_received', application_id: saved.id })
-    }).catch(function(){ /* non-critical: confirmation email failing should not affect the submission */ });
-  }
+  // Confirmation email + the alert to the staff inbox - never blocks the success screen. By application id when we have it,
+  // by the customer's email when the save could not tell us the id. (A bot that filled the hidden box passes notify = false.)
+  if(notify !== false) notifyNewApplication(saved && saved.id ? { action: 'application_received', application_id: saved.id } : { action: 'application_received', customer_email: APP.customer_email });
 }
 
 function escapeHtml(s){
